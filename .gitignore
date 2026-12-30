@@ -1,0 +1,19 @@
+# macOS metadata
+.DS_Store
+._*
+
+# Build & RPM packaging outputs
+/build/
+/rpmbuild/
+/dist/
+*.o
+moc_*.cpp
+*.rpm
+*.sha256
+
+# Temporary & editor files
+*~
+*.swp
+*.swo
+__pycache__/
+*.pyc

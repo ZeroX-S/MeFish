@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="132px" height="132px" viewBox="0 0 44 44">
+  <defs>
+    <linearGradient id="thG" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#DCEBFF"/>
+      <stop offset="100%" stop-color="#89BAF8"/>
+    </linearGradient>
+  </defs>
+  <circle cx="22" cy="23.2" r="16.2" fill="#48000000"/>
+  <circle cx="22" cy="22" r="15.8" fill="url(#thG)" stroke="#68ACFF" stroke-width="1.2"/>
+  <circle cx="22" cy="22" r="5.2" fill="#22000000"/>
+</svg>

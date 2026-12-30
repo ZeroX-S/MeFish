@@ -1,0 +1,1190 @@
+#!/usr/bin/env python3
+"""MeFish 2.0 Lipstick Harmattan Shell controller & non-destructive overlay manager.
+
+Uses read-only `mount --bind` overlays generated in `/var/lib/mefish/lipstick-overlay`
+so `/usr/share/lipstick-jolla-home-qt5` on the root filesystem stays 100% unmodified!
+
+Usage:
+  mefish-ctl status          Show overlay mount & modular dconf shell toggles
+  mefish-ctl install-hook    Generate & bind-mount Lipstick overlays + systemd boot unit (root)
+  mefish-ctl uninstall-hook  Unmount all overlays, remove boot unit, restore stock state (root)
+  mefish-ctl mount-overlay   Bind-mount generated overlay files (used by systemd boot unit)
+  mefish-ctl umount-overlay  Unmount all MeFish bind-mounts cleanly
+  mefish-ctl enable          Enable MeFish Harmattan Shell (auto-mounts overlay if root)
+  mefish-ctl disable         Instant zero-restart switch back to stock Jolla Home
+  mefish-ctl restart         Restart user lipstick.service cleanly (with auto-rollback watchdog)
+"""
+import hashlib
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+LIPSTICK_DIR = Path("/usr/share/lipstick-jolla-home-qt5")
+OVERLAY_DIR = Path("/var/lib/mefish/lipstick-overlay")
+SYSTEMD_UNIT = Path("/etc/systemd/system/mefish-lipstick-overlay.service")
+MARKER = "MEFISH_LIPSTICK_HOOK"
+
+DCONF_HOME = "/desktop/mefish/lipstick_enabled"
+DCONF_SWIPE = "/desktop/mefish/shell_swipe"
+DCONF_TOP_CLOSE = "/desktop/mefish/shell_top_close"
+DCONF_TOPMENU = "/desktop/mefish/shell_topmenu"
+DCONF_BANNERS = "/desktop/mefish/shell_banners"
+DCONF_VOLUME = "/desktop/mefish/shell_volume"
+DCONF_LOCKSCREEN = "/desktop/mefish/shell_lockscreen"
+DCONF_DOCK = "/desktop/mefish/shell_dock"
+
+BRIDGE_URL = "file:///usr/share/harbour-mefish/lipstick/LipstickBridge.qml"
+TOPMENU_URL = "file:///usr/share/harbour-mefish/lipstick/HarmattanTopMenu.qml"
+BANNER_URL = "file:///usr/share/harbour-mefish/lipstick/HarmattanBanner.qml"
+VOLUME_URL = "file:///usr/share/harbour-mefish/lipstick/HarmattanVolumeBar.qml"
+LOCK_URL = "file:///usr/share/harbour-mefish/lipstick/HarmattanLockScreen.qml"
+QUICKLAUNCH_URL = "file:///usr/share/harbour-mefish/lipstick/HarmattanQuickLaunch.qml"
+
+TARGET_RELPATHS = [
+    "main.qml",
+    "layers/HomeLayer.qml",
+    "layers/EdgeLayer.qml",
+    "layers/LauncherLayer.qml",
+    "launcher/LauncherView.qml",
+    "layers/LayerEdgeIndicator.qml",
+    "layers/Layer.qml",
+    "layers/StackLayer.qml",
+    "layers/LockScreenLayer.qml",
+    "layers/TopMenuLayer.qml",
+    "topmenu/TopMenuWindow.qml",
+    "notifications/NotificationPreview.qml",
+    "volumecontrol/VolumeControl.qml",
+    "lockscreen/LockItem.qml",
+    "lockscreen/LockScreen.qml",
+    "compositor/BlurSource.qml",
+]
+
+
+def user_env():
+    env = dict(os.environ)
+    try:
+        u = pwd.getpwnam("defaultuser")
+        env["HOME"] = u.pw_dir
+        env["USER"] = u.pw_name
+        env["LOGNAME"] = u.pw_name
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{u.pw_uid}"
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{u.pw_uid}/dbus/user_bus_socket"
+        return u, env
+    except KeyError:
+        return None, env
+
+
+def run_as_user(cmd, timeout=15):
+    u, env = user_env()
+    kw = {"env": env, "capture_output": True, "text": True, "timeout": timeout}
+    if os.geteuid() == 0 and u is not None:
+        kw["user"] = u.pw_uid
+        kw["group"] = u.pw_gid
+        kw["extra_groups"] = os.getgrouplist(u.pw_name, u.pw_gid)
+    return subprocess.run(cmd, **kw)
+
+
+def active_mounts():
+    mounts = set()
+    try:
+        for line in Path("/proc/mounts").read_text(errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].startswith(str(LIPSTICK_DIR)):
+                mounts.add(parts[1])
+    except OSError:
+        pass
+    return mounts
+
+
+def is_hook_installed():
+    main_p = LIPSTICK_DIR / "main.qml"
+    return main_p.exists() and MARKER in main_p.read_text(errors="replace")
+
+
+def get_dconf_bool(key, default=False):
+    r = run_as_user(["dconf", "read", key])
+    s = r.stdout.strip()
+    if r.returncode == 0 and s in ("true", "false"):
+        return s == "true"
+    return default
+
+
+def set_dconf_bool(key, on):
+    val = "true" if on else "false"
+    r = run_as_user(["dconf", "write", key, val])
+    if r.returncode != 0:
+        print(f"ERROR: dconf write {key} failed: {r.stderr.strip()}", file=sys.stderr)
+        return False
+    return True
+
+
+def ensure_default_dconf():
+    defaults = [
+        (DCONF_SWIPE, True),
+        (DCONF_TOP_CLOSE, False),
+        (DCONF_TOPMENU, True),
+        (DCONF_BANNERS, True),
+        (DCONF_VOLUME, True),
+        (DCONF_LOCKSCREEN, True),
+        (DCONF_DOCK, True),
+    ]
+    for k, dv in defaults:
+        r = run_as_user(["dconf", "read", k])
+        if r.returncode != 0 or r.stdout.strip() == "":
+            set_dconf_bool(k, dv)
+
+
+def umount_all():
+    mounted = active_mounts()
+    prefix = str(LIPSTICK_DIR) + "/"
+    for dst in sorted(mounted, reverse=True):
+        if dst.startswith(prefix):
+            subprocess.run(["umount", "-l", dst], check=False)
+
+
+def cleanup_legacy_inplace_backups():
+    """Restore any v1.0 .mefish-stock files so /usr/share/lipstick-jolla-home-qt5 is 100% stock on disk."""
+    for rel in TARGET_RELPATHS:
+        p = LIPSTICK_DIR / rel
+        bak = p.with_suffix(p.suffix + ".mefish-stock")
+        if bak.exists():
+            shutil.copy2(bak, p)
+            bak.unlink()
+            print(f"Restored pristine stock file on disk: {p}")
+
+
+def ensure_import(txt, imp="import Nemo.Configuration 1.0"):
+    if imp in txt:
+        return txt
+    lines = txt.splitlines(keepends=True)
+    last_imp = -1
+    for i, ln in enumerate(lines):
+        if ln.lstrip().startswith("import "):
+            last_imp = i
+    if last_imp >= 0:
+        lines.insert(last_imp + 1, imp + "\n")
+        return "".join(lines)
+    return imp + "\n" + txt
+
+
+def must_replace(txt, anchor, replacement, label):
+    if anchor not in txt:
+        raise RuntimeError(f"Anchor not found in {label}: {anchor[:60]!r}")
+    return txt.replace(anchor, replacement, 1)
+
+
+def build_overlays():
+    OVERLAY_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1. main.qml (CRITICAL: keep Switcher visible=true with opacity=0 so SwitcherItem keeps Wayland surfaces Minimized instead of Hidden!)
+    t = (LIPSTICK_DIR / "main.qml").read_text()
+    t = must_replace(
+        t,
+        "        Switcher {\n            id: switcher\n            anchors.fill: parent\n        }",
+        f"""        // {MARKER}
+        ConfigurationValue {{
+            id: mefishLipstickConfig
+            key: "{DCONF_HOME}"
+            defaultValue: false
+        }}
+        readonly property bool mefishActive: !!mefishLipstickConfig.value && mefishLoader.status === Loader.Ready
+        readonly property Item mefishBridge: mefishLoader.item
+
+        Switcher {{
+            id: switcher
+            anchors.fill: parent
+            opacity: desktop.mefishActive ? 0.0 : 1.0
+            enabled: !desktop.mefishActive
+        }}
+
+        Loader {{
+            id: mefishLoader
+            anchors.fill: parent
+            z: 5
+            asynchronous: true
+            active: !!mefishLipstickConfig.value
+                && Lipstick.compositor
+                && Lipstick.compositor.homeLayer
+                && Lipstick.compositor.homeLayer.window !== null
+            source: active ? "{BRIDGE_URL}" : ""
+            onLoaded: {{
+                if (item) {{
+                    item.desktopPage = desktop
+                    item.stockSwitcher = switcher
+                }}
+            }}
+        }}""",
+        "main.qml",
+    )
+    hint_a = "if (!Lipstick.compositor.topMenuHinting && Lipstick.compositor.multitaskingHome) {"
+    if hint_a in t:
+        t = t.replace(hint_a, "if (!desktop.mefishActive && !Lipstick.compositor.topMenuHinting && Lipstick.compositor.multitaskingHome) {", 1)
+    (OVERLAY_DIR / "main.qml").write_text(t)
+
+    # 2. layers/HomeLayer.qml
+    t = (LIPSTICK_DIR / "layers/HomeLayer.qml").read_text()
+    t = must_replace(
+        t,
+        "    peekFilter {\n        leftEnabled: Lipstick.compositor.systemInitComplete\n        rightEnabled: Lipstick.compositor.systemInitComplete\n        threshold: homescreen._minimizeThreshold\n    }\n\n    dragArea.enabled: !currentItem.maximized && Lipstick.compositor.systemInitComplete\n                      && !Lipstick.compositor.homeTouchBlocked",
+        f"""    // {MARKER}
+    ConfigurationValue {{
+        id: mefishHomeLayerConfig
+        key: "{DCONF_HOME}"
+        defaultValue: false
+    }}
+    ConfigurationValue {{
+        id: mefishHomeSwipeConfig
+        key: "{DCONF_SWIPE}"
+        defaultValue: true
+    }}
+    readonly property bool mefishHomeEnabled: !!mefishHomeLayerConfig.value
+    readonly property bool mefishHomeSwipeEnabled: !!mefishHomeSwipeConfig.value
+    onMefishHomeEnabledChanged: {{
+        if (mefishHomeEnabled && currentItem !== switcherLayer) {{
+            setCurrentItem(switcherLayer, false)
+        }}
+    }}
+
+    peekFilter {{
+        leftEnabled: !mefishHomeEnabled && Lipstick.compositor.systemInitComplete
+        rightEnabled: !mefishHomeEnabled && Lipstick.compositor.systemInitComplete
+        threshold: homescreen._minimizeThreshold
+    }}
+
+    dragArea.enabled: !mefishHomeEnabled && !currentItem.maximized && Lipstick.compositor.systemInitComplete
+                      && !Lipstick.compositor.homeTouchBlocked""",
+        "HomeLayer.qml",
+    )
+    cur_a = "    onCurrentItemChanged: {\n        if (active) {\n            Lipstick.compositor.setCurrentWindow(currentItem.window)\n        }\n    }"
+    if cur_a in t:
+        t = t.replace(
+            cur_a,
+            "    onCurrentItemChanged: {\n        if (mefishHomeEnabled && currentItem !== switcherLayer) {\n            setCurrentItem(switcherLayer, false)\n            return\n        }\n        if (active) {\n            Lipstick.compositor.setCurrentWindow(currentItem.window)\n        }\n    }",
+            1,
+        )
+    if "            backgroundVisible: true" in t:
+        t = t.replace("            backgroundVisible: true", "            backgroundVisible: true\n            visible: !homescreen.mefishHomeEnabled", 1)
+    scale_a = "            scale: {\n                if (inhibitScale) {"
+    if scale_a in t:
+        t = t.replace(scale_a, "            scale: {\n                if (homescreen.mefishHomeEnabled && homescreen.mefishHomeSwipeEnabled) return 1\n                if (inhibitScale) {", 1)
+    (OVERLAY_DIR / "layers").mkdir(parents=True, exist_ok=True)
+    (OVERLAY_DIR / "layers/HomeLayer.qml").write_text(t)
+
+    # 2b. layers/EdgeLayer.qml (allow TopMenuLayer & LauncherLayer to unclip screen-pinned Harmattan overlays while preserving transitioning!)
+    t = (LIPSTICK_DIR / "layers/EdgeLayer.qml").read_text()
+    t = must_replace(
+        t,
+        """    mergeWindows: false
+    clip: edgeLayer._showActive
+                || edgeLayer._hideActive
+                || edgeLayer._smoothClip
+                || edgeLayer.pinned
+                || (interactiveArea && interactiveArea.drag.active)
+                || gestureTransition.running
+                || visibleTransition.running
+                || hintAnimation.running""",
+        f"""    // {MARKER}
+    property bool mefishUnclip: false
+    readonly property bool _mefishMovingClip: edgeLayer._showActive
+                || edgeLayer._hideActive
+                || edgeLayer._smoothClip
+                || edgeLayer.pinned
+                || (interactiveArea && interactiveArea.drag.active)
+                || gestureTransition.running
+                || visibleTransition.running
+                || hintAnimation.running
+
+    mergeWindows: false
+    transitioning: mefishUnclip ? _mefishMovingClip : clip
+    clip: mefishUnclip ? false : _mefishMovingClip""",
+        "EdgeLayer.qml",
+    )
+    t = t.replace(
+        "duration: Private.Config.transitionAnimations ? 200 : 1",
+        "duration: (!edgeLayer.mefishUnclip && Private.Config.transitionAnimations) ? 200 : 1",
+    )
+    t = t.replace(
+        "duration: Private.Config.transitionAnimations ? 300 : 1",
+        "duration: (!edgeLayer.mefishUnclip && Private.Config.transitionAnimations) ? 300 : 1",
+    )
+    (OVERLAY_DIR / "layers/EdgeLayer.qml").write_text(t)
+
+    # 3. layers/LauncherLayer.qml + 3b. launcher/LauncherView.qml
+    # In MeFish Harmattan mode, Quick Launch Bar & Bottom-Edge App Lift run directly on the compositor scene
+    # (zero LauncherLayer.active binding loops, zero full-screen launcherInteractiveArea swipe-down steal!),
+    # while keeping Launcher instantiated so Lipstick.compositor.launcherModel stays live and stock SFOS
+    # bottom app drawer restores 100% cleanly the instant lipstick_enabled flips to false!
+    t = ensure_import((LIPSTICK_DIR / "layers/LauncherLayer.qml").read_text())
+    t = must_replace(
+        t,
+        "    peekFilter {\n        enabled: Lipstick.compositor.systemInitComplete",
+        f"""    // {MARKER}
+    ConfigurationValue {{
+        id: mefishLauncherLayerConfig
+        key: "{DCONF_HOME}"
+        defaultValue: false
+    }}
+    readonly property bool mefishHomeEnabled: !!mefishLauncherLayerConfig.value
+
+    onMefishHomeEnabledChanged: {{
+        if (mefishHomeEnabled) {{
+            resetPinning()
+            if (active) hide()
+        }}
+    }}
+    Binding {{
+        target: launcherLayer.edgeFilter
+        property: "enabled"
+        value: false
+        when: launcherLayer.mefishHomeEnabled
+    }}
+    Binding {{
+        target: launcherLayer.peekFilter
+        property: "bottomEnabled"
+        value: false
+        when: launcherLayer.mefishHomeEnabled
+    }}
+    Binding {{
+        target: launcherLayer.interactiveArea
+        property: "enabled"
+        value: false
+        when: launcherLayer.mefishHomeEnabled && launcherLayer.interactiveArea !== null
+    }}
+
+    peekFilter {{
+        enabled: !mefishHomeEnabled && Lipstick.compositor.systemInitComplete""",
+        "LauncherLayer.qml",
+    )
+    t = t.replace(
+        "running: launcherLayer._moving && !launcherLayer.pinned && !launcherLayer.hinting",
+        "running: !launcherLayer.mefishHomeEnabled && launcherLayer._moving && !launcherLayer.pinned && !launcherLayer.hinting",
+        1,
+    )
+    t = t.replace(
+        "    function showHint() {\n        if (!_moving && Lipstick.compositor.edgeHintsEnabled) {",
+        "    function showHint() {\n        if (!mefishHomeEnabled && !_moving && Lipstick.compositor.edgeHintsEnabled) {",
+        1,
+    )
+    t = t.replace(
+        "    MenuBackground {\n        z: -1",
+        "    MenuBackground {\n        visible: !launcherLayer.mefishHomeEnabled\n        z: -1",
+        1,
+    )
+    (OVERLAY_DIR / "layers/LauncherLayer.qml").write_text(t)
+
+    # 3b. launcher/LauncherView.qml (keep Launcher instantiated for Lipstick.compositor.launcherModel!)
+    t = ensure_import((LIPSTICK_DIR / "launcher/LauncherView.qml").read_text())
+    t = must_replace(
+        t,
+        "        Launcher {\n            id: launcher",
+        f"""        // {MARKER}
+        ConfigurationValue {{ id: mefishLvHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+        readonly property bool mefishHomeEnabled: !!mefishLvHomeCfg.value
+
+        Launcher {{
+            id: launcher
+            opacity: page.mefishHomeEnabled ? 0.0 : 1.0""",
+        "LauncherView.qml",
+    )
+    t = t.replace(
+        "            enabled: visible",
+        "            enabled: !page.mefishHomeEnabled && visible",
+        1,
+    )
+    (OVERLAY_DIR / "launcher").mkdir(parents=True, exist_ok=True)
+    (OVERLAY_DIR / "launcher/LauncherView.qml").write_text(t)
+
+    # 4. layers/LayerEdgeIndicator.qml (hide bottom white edge handles in Harmattan Swipe mode)
+    t = ensure_import((LIPSTICK_DIR / "layers/LayerEdgeIndicator.qml").read_text())
+    t = must_replace(
+        t,
+        "    visible: Lipstick.compositor.edgeHintsEnabled",
+        f"""    // {MARKER}
+    ConfigurationValue {{ id: mefishEdgeHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+    ConfigurationValue {{ id: mefishEdgeSwipeCfg; key: "{DCONF_SWIPE}"; defaultValue: true }}
+    visible: !(!!mefishEdgeHomeCfg.value && !!mefishEdgeSwipeCfg.value) && Lipstick.compositor.edgeHintsEnabled""",
+        "LayerEdgeIndicator.qml",
+    )
+    (OVERLAY_DIR / "layers/LayerEdgeIndicator.qml").write_text(t)
+
+    # 5. layers/Layer.qml (expose pixel-accurate peek margins & hide peekArea cleanly during swipe/transition without touching contentItem.opacity!)
+    t = ensure_import((LIPSTICK_DIR / "layers/Layer.qml").read_text())
+    t = must_replace(
+        t,
+        "    PeekArea {\n        id: peekArea",
+        f"""    // {MARKER}
+    ConfigurationValue {{ id: mefishLayerHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+    ConfigurationValue {{ id: mefishLayerSwipeCfg; key: "{DCONF_SWIPE}"; defaultValue: true }}
+    property bool mefishHoldPeekHidden: false
+    property bool mefishSuppressed: false
+    readonly property real mefishPeekLeft: peekArea.anchors.leftMargin
+    readonly property real mefishPeekRight: peekArea.anchors.rightMargin
+    readonly property real mefishPeekTop: peekArea.anchors.topMargin
+    readonly property bool mefishHideDuringAppSwipe: !!mefishLayerHomeCfg.value && !!mefishLayerSwipeCfg.value
+        && (layer === Lipstick.compositor.peekingLayer || layer === Lipstick.compositor.appLayer)
+        && (peekArea.peeking || peekArea.closing || layer.mefishHoldPeekHidden)
+        && Lipstick.compositor.appLayer.exposed
+        && !Lipstick.compositor.launcherLayer.exposed
+        && !Lipstick.compositor.topMenuLayer.exposed
+        && !Lipstick.compositor.alarmLayer.exposed
+        && !Lipstick.compositor.dialogLayer.exposed
+        && !Lipstick.compositor.cameraLayer.exposed
+        && !Lipstick.compositor.lockScreenLayer.exposed
+
+    PeekArea {{
+        id: peekArea
+        snapshotSource.opacity: (layer.mefishHideDuringAppSwipe || layer.mefishSuppressed) ? 0.0 : 1.0
+        transitionItem.opacity: (layer.mefishHideDuringAppSwipe || layer.mefishSuppressed) ? 0.0 : 1.0""",
+        "Layer.qml",
+    )
+    (OVERLAY_DIR / "layers/Layer.qml").write_text(t)
+
+    # 5b. layers/StackLayer.qml (eliminate 150ms freeze + 300ms flat fade + 600ms close-to-home on AppLayer!)
+    t = ensure_import((LIPSTICK_DIR / "layers/StackLayer.qml").read_text())
+    t = must_replace(
+        t,
+        "    enabled: active",
+        f"""    // {MARKER}
+    ConfigurationValue {{ id: mefishStackHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+    ConfigurationValue {{ id: mefishStackSwipeCfg; key: "{DCONF_SWIPE}"; defaultValue: true }}
+    readonly property bool mefishIsAppLayer: Lipstick.compositor
+        && layer === Lipstick.compositor.appLayer
+        && !!mefishStackHomeCfg.value
+        && !!mefishStackSwipeCfg.value
+    signal mefishWindowActivated(int prevWinId, int newWinId)
+    childrenOpaque: !(mefishIsAppLayer && (mefishSuppressed || mefishHoldPeekHidden))
+
+    enabled: active""",
+        "StackLayer.qml header",
+    )
+    t = must_replace(
+        t,
+        """            if (window && window != w) {
+                // If another window was showing fade it out before showing the new one.
+                w.visible = false
+                if (!exclusive) {
+                     // Don't actually close the current window when the transition finishes.
+                    _ignoreCloseFor = window
+                }
+                if ((locked || !windowVisible) && !closing) {
+                    closed()
+                } else {
+                    close()
+                }
+            } else {""",
+        """            if (window && window != w) {
+                if (layer.mefishIsAppLayer && !locked && windowVisible) {
+                    var prevObj = window
+                    var prevId = (prevObj && prevObj.window) ? (prevObj.window.windowId || 0) : 0
+                    var nextId = (w && w.window) ? (w.window.windowId || 0) : 0
+                    layer.mefishWindowActivated(prevId, nextId)
+                    prevObj.exposed = false
+                    if (prevObj.parent == contentItem) {
+                        prevObj.parent = null
+                    }
+                    _showWindow(w, true)
+                } else {
+                    // If another window was showing fade it out before showing the new one.
+                    w.visible = false
+                    if (!exclusive) {
+                        // Don't actually close the current window when the transition finishes.
+                        _ignoreCloseFor = window
+                    }
+                    if ((locked || !windowVisible) && !closing) {
+                        closed()
+                    } else {
+                        close()
+                    }
+                }
+            } else {""",
+        "StackLayer.qml direct switch",
+    )
+    t = must_replace(
+        t,
+        """        opacity = 0
+
+        windowShown(w)
+
+        showAnimation.retries = 0
+
+        // This prevents the opaque binding from evaluating to true briefly when the window
+        // becomes active but before the fade in animation is started.
+        transitionIsPending = true
+
+        window = w
+        Lipstick.compositor.setCurrentWindow(w)""",
+        """        var mefishPrevId = (layer.mefishIsAppLayer && window && window != w && window.window)
+            ? (window.window.windowId || 0) : 0
+        opacity = layer.mefishIsAppLayer ? 1.0 : 0
+
+        windowShown(w)
+
+        showAnimation.retries = 0
+
+        // This prevents the opaque binding from evaluating to true briefly when the window
+        // becomes active but before the fade in animation is started.
+        transitionIsPending = !layer.mefishIsAppLayer
+
+        window = w
+        Lipstick.compositor.setCurrentWindow(w)""",
+        "StackLayer.qml _showWindow setup",
+    )
+    t = must_replace(
+        t,
+        """        if (windowVisible && (active || peekedAt)) {
+            delayAnimation.duration = quick ? 0 : 150
+            showAnimation.restart()
+        } else {
+            opacity = 1.0
+        }""",
+        """        if (layer.mefishIsAppLayer) {
+            showAnimation.cancel()
+            opacity = 1.0
+            if (layer.mergeWindows && w && w.mapped) {
+                layer.cacheWindow(w)
+            }
+            var mefishNewId = (w && w.window) ? (w.window.windowId || 0) : 0
+            if (mefishNewId > 0) {
+                layer.mefishWindowActivated(mefishPrevId, mefishNewId)
+            }
+        } else if (windowVisible && (active || peekedAt)) {
+            delayAnimation.duration = quick ? 0 : 150
+            showAnimation.restart()
+        } else {
+            opacity = 1.0
+        }""",
+        "StackLayer.qml _showWindow animation",
+    )
+    (OVERLAY_DIR / "layers/StackLayer.qml").write_text(t)
+
+    # 6. topmenu/TopMenuWindow.qml (Harmattan sysuid Status Menu + Power Key Dialog)
+    t = ensure_import((LIPSTICK_DIR / "topmenu/TopMenuWindow.qml").read_text())
+    t = must_replace(
+        t,
+        "            TopMenu {\n                id: menu",
+        f"""            // {MARKER}
+            ConfigurationValue {{ id: mefishTmHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+            ConfigurationValue {{ id: mefishTmMenuCfg; key: "{DCONF_TOPMENU}"; defaultValue: true }}
+            ConfigurationValue {{ id: mefishTmPowerCfg; key: "{DCONF_VOLUME}"; defaultValue: true }}
+            readonly property bool mefishMenuActive: !!mefishTmHomeCfg.value
+                && (Lipstick.compositor.powerKeyPressed ? !!mefishTmPowerCfg.value : !!mefishTmMenuCfg.value)
+
+            Loader {{
+                id: mefishTopMenuLoader
+                anchors.fill: parent
+                z: 200
+                active: page.mefishMenuActive
+                source: active ? "{TOPMENU_URL}" : ""
+                onLoaded: {{
+                    if (item) {{
+                        item.onShutdownRequested.connect(function() {{ dsmeDbus.call("req_shutdown", []) }})
+                        item.onRebootRequested.connect(function() {{ dsmeDbus.call("req_reboot", []) }})
+                    }}
+                }}
+            }}
+
+            TopMenu {{
+                id: menu
+                opacity: page.mefishMenuActive ? 0.0 : 1.0
+                enabled: !page.mefishMenuActive
+
+            Binding {{
+                target: menu.exposedArea
+                property: "visible"
+                value: false
+                when: page.mefishMenuActive
+            }}""",
+        "TopMenuWindow.qml",
+    )
+    t = t.replace(
+        "            clip: menu.smallScreenLayout",
+        "            clip: !page.mefishMenuActive && menu.smallScreenLayout",
+        1,
+    )
+    t = t.replace(
+        "visible: Lipstick.compositor.edgeHintsEnabled",
+        "visible: !page.mefishMenuActive && Lipstick.compositor.edgeHintsEnabled",
+    )
+    t = t.replace(
+        "active: Screen.topCutout.height > 0 && Lipstick.compositor.edgeHintsEnabled",
+        "active: !page.mefishMenuActive && Screen.topCutout.height > 0 && Lipstick.compositor.edgeHintsEnabled",
+    )
+    margin_a = "                value: (Lipstick.compositor.topMenuLayer._transposed"
+    if margin_a in t:
+        t = t.replace(
+            margin_a,
+            "                value: page.mefishMenuActive ? 0 : (Lipstick.compositor.topMenuLayer._transposed",
+            1,
+        )
+    (OVERLAY_DIR / "topmenu").mkdir(parents=True, exist_ok=True)
+    (OVERLAY_DIR / "topmenu/TopMenuWindow.qml").write_text(t)
+
+    # 7. notifications/NotificationPreview.qml (Harmattan dark MBanner notification popups)
+    t = ensure_import((LIPSTICK_DIR / "notifications/NotificationPreview.qml").read_text())
+    t = must_replace(
+        t,
+        "    Private.SwipeItem {\n        id: popupArea",
+        f"""    // {MARKER}
+    ConfigurationValue {{ id: mefishNpHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+    ConfigurationValue {{ id: mefishNpBannerCfg; key: "{DCONF_BANNERS}"; defaultValue: true }}
+    readonly property bool mefishBannerActive: !!mefishNpHomeCfg.value && !!mefishNpBannerCfg.value
+
+    Loader {{
+        id: mefishBannerLoader
+        anchors.fill: parent
+        z: 200
+        active: notificationWindow.mefishBannerActive
+        visible: notificationWindow.mefishBannerActive && notificationWindow.showNotification
+        source: active ? "{BANNER_URL}" : ""
+        onLoaded: {{
+            if (item) item.hostWindow = notificationWindow
+        }}
+    }}
+
+    Private.SwipeItem {{
+        id: popupArea
+        visible: !notificationWindow.mefishBannerActive
+        enabled: !notificationWindow.mefishBannerActive""",
+        "NotificationPreview.qml",
+    )
+    t = t.replace(
+        "    MouseArea {\n        id: bannerArea",
+        "    MouseArea {\n        id: bannerArea\n        visible: !notificationWindow.mefishBannerActive",
+        1,
+    )
+    (OVERLAY_DIR / "notifications").mkdir(parents=True, exist_ok=True)
+    (OVERLAY_DIR / "notifications/NotificationPreview.qml").write_text(t)
+
+    # 6b. layers/TopMenuLayer.qml (unclip screen-pinned HarmattanTopMenu, disable top-edge pull-down in N9 single-tap mode, and share live VolumeControl handle)
+    t = ensure_import((LIPSTICK_DIR / "layers/TopMenuLayer.qml").read_text())
+    t = must_replace(
+        t,
+        "    childrenOpaque: false",
+        f"""    // {MARKER}
+    ConfigurationValue {{ id: mefishTmlHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+    ConfigurationValue {{ id: mefishTmlMenuCfg; key: "{DCONF_TOPMENU}"; defaultValue: true }}
+    ConfigurationValue {{ id: mefishTmlPwrCfg; key: "{DCONF_VOLUME}"; defaultValue: true }}
+    readonly property bool mefishTmlActive: !!mefishTmlHomeCfg.value && !!mefishTmlMenuCfg.value
+    readonly property bool mefishMenuActive: !!mefishTmlHomeCfg.value
+        && (Lipstick.compositor.powerKeyPressed ? !!mefishTmlPwrCfg.value : !!mefishTmlMenuCfg.value)
+    property QtObject mefishVolumeControl: null
+    property Item mefishVolumeBar: null
+    mefishUnclip: mefishMenuActive
+
+    onMefishTmlActiveChanged: {{
+        if (!mefishTmlActive && active) hide()
+    }}
+
+    Binding {{
+        target: topMenuLayer.edgeFilter
+        property: "enabled"
+        value: false
+        when: topMenuLayer.mefishTmlActive
+    }}
+    Binding {{
+        target: topMenuLayer.peekFilter
+        property: "topEnabled"
+        value: false
+        when: topMenuLayer.mefishTmlActive
+    }}
+    Binding {{
+        target: topMenuLayer.peekFilter
+        property: "leftEnabled"
+        value: false
+        when: topMenuLayer.mefishTmlActive
+    }}
+    Binding {{
+        target: topMenuLayer.peekFilter
+        property: "rightEnabled"
+        value: false
+        when: topMenuLayer.mefishTmlActive
+    }}
+    Binding {{
+        target: topMenuLayer.interactiveArea
+        property: "enabled"
+        value: false
+        when: topMenuLayer.mefishTmlActive && topMenuLayer.interactiveArea !== null
+    }}
+
+    childrenOpaque: false""",
+        "TopMenuLayer.qml",
+    )
+    (OVERLAY_DIR / "layers/TopMenuLayer.qml").write_text(t)
+
+    # 8. volumecontrol/VolumeControl.qml (Harmattan top black Volume strip — suppress automatically when HarmattanTopMenu is open so zero overlap & zero post-close pop!)
+    t = ensure_import((LIPSTICK_DIR / "volumecontrol/VolumeControl.qml").read_text())
+    t = must_replace(
+        t,
+        "    Item {\n        id: volumeArea",
+        f"""    // {MARKER}
+    ConfigurationValue {{ id: mefishVolHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+    ConfigurationValue {{ id: mefishVolCfg; key: "{DCONF_VOLUME}"; defaultValue: true }}
+    readonly property bool mefishVolumeActive: !!mefishVolHomeCfg.value && !!mefishVolCfg.value
+    readonly property bool mefishSuppressForTopMenu: mefishVolumeActive
+        && !!(Lipstick.compositor && Lipstick.compositor.topMenuLayer
+              && (Lipstick.compositor.topMenuLayer.active
+                  || Lipstick.compositor.topMenuLayer._showActive
+                  || Lipstick.compositor.topMenuLayer.exposed)
+              && !Lipstick.compositor.powerKeyPressed)
+    onMefishSuppressForTopMenuChanged: {{
+        if (mefishSuppressForTopMenu) {{
+            hideTimer.stop()
+            volumeBar.state = ""
+            volumeControl.windowVisible = false
+        }}
+    }}
+
+    Item {{
+        id: volumeArea
+        visible: !volumeBar.mefishSuppressForTopMenu
+
+        Loader {{
+            id: mefishVolumeLoader
+            anchors.fill: parent
+            z: 200
+            active: volumeBar.mefishVolumeActive
+            source: active ? "{VOLUME_URL}" : ""
+            onLoaded: {{
+                if (item) {{
+                    item.hostWindow = volumeBar
+                    item.hostRect = volumeRect
+                    item.hostProfile = profileControl
+                    item.hostVolumeControl = volumeControl
+                }}
+                if (Lipstick.compositor && Lipstick.compositor.topMenuLayer
+                    && Lipstick.compositor.topMenuLayer.mefishVolumeControl !== undefined) {{
+                    Lipstick.compositor.topMenuLayer.mefishVolumeControl = volumeControl
+                    Lipstick.compositor.topMenuLayer.mefishVolumeBar = volumeBar
+                }}
+            }}
+        }}""",
+        "VolumeControl.qml",
+    )
+    t = must_replace(
+        t,
+        """        onWindowVisibleChanged: {
+            if (volumeControl.windowVisible && !suppressVolumeBar) {""",
+        """        onWindowVisibleChanged: {
+            if (volumeControl.windowVisible && volumeBar.mefishSuppressForTopMenu) {
+                hideTimer.stop()
+                volumeBar.state = ""
+                volumeControl.windowVisible = false
+                suppressVolumeBar = false
+                return
+            }
+            if (volumeControl.windowVisible && !suppressVolumeBar) {""",
+        "VolumeControl.qml onWindowVisibleChanged",
+    )
+    t = must_replace(
+        t,
+        "                    if (volumeControl.windowVisible) {",
+        "                    if (volumeControl.windowVisible || volumeBar.mefishSuppressForTopMenu) {",
+        "VolumeControl.qml first-press in TopMenu",
+    )
+    t = must_replace(
+        t,
+        """            volumeBar.state = "showBarKey"
+            volumeControl.windowVisible = true
+            restartHideTimerIfWindowVisibleAndWarningNotVisible()""",
+        """            if (volumeBar.mefishSuppressForTopMenu) {
+                hideTimer.stop()
+                volumeBar.state = ""
+                volumeControl.windowVisible = false
+            } else {
+                volumeBar.state = "showBarKey"
+                volumeControl.windowVisible = true
+                restartHideTimerIfWindowVisibleAndWarningNotVisible()
+            }""",
+        "VolumeControl.qml suppress state while TopMenu open",
+    )
+    t = must_replace(
+        t,
+        """        onShowVolumeBar: {
+            volumeBar.state = "showBarExternal\"""",
+        """        onShowVolumeBar: {
+            if (volumeBar.mefishSuppressForTopMenu) return
+            volumeBar.state = "showBarExternal\"""",
+        "VolumeControl.qml onShowVolumeBar",
+    )
+    (OVERLAY_DIR / "volumecontrol").mkdir(parents=True, exist_ok=True)
+    (OVERLAY_DIR / "volumecontrol/VolumeControl.qml").write_text(t)
+
+    # 9. lockscreen/LockItem.qml (Harmattan Lock Screen & LPM Glance — hide all stock LockItem visual children so zero stock clock/carrier flashes during slide-to-unlock!)
+    t = ensure_import((LIPSTICK_DIR / "lockscreen/LockItem.qml").read_text())
+    t = must_replace(
+        t,
+        "    PullDownMenu {\n        id: pullDownMenu",
+        f"""    // {MARKER}
+    ConfigurationValue {{ id: mefishLkHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+    ConfigurationValue {{ id: mefishLkCfg; key: "{DCONF_LOCKSCREEN}"; defaultValue: true }}
+    readonly property bool mefishLockActive: !!mefishLkHomeCfg.value && !!mefishLkCfg.value
+
+    Loader {{
+        id: mefishLockLoader
+        parent: lockItem
+        anchors.fill: parent
+        z: 200
+        active: lockItem.mefishLockActive
+        source: active ? "{LOCK_URL}" : ""
+        onLoaded: {{
+            if (item) {{
+                item.hostLockItem = lockItem
+                item.hostLockScreen = lockScreen
+            }}
+        }}
+    }}
+
+    PullDownMenu {{
+        id: pullDownMenu
+        visible: !lockItem.mefishLockActive""",
+        "LockItem.qml",
+    )
+    t = t.replace(
+        '    MouseArea {\n        objectName: "LockItem_hintEdges"',
+        '    MouseArea {\n        objectName: "LockItem_hintEdges"\n        visible: !lockItem.mefishLockActive',
+        1,
+    )
+    t = t.replace(
+        "    ContrastBackground {\n        id: centerBackground",
+        "    ContrastBackground {\n        id: centerBackground\n        visible: !lockItem.mefishLockActive",
+        1,
+    )
+    t = t.replace(
+        "        visible: mpris.item && mpris.item.enabled",
+        "        visible: !lockItem.mefishLockActive && mpris.item && mpris.item.enabled",
+        1,
+    )
+    t = t.replace(
+        "        visible: clock.visible",
+        "        visible: !lockItem.mefishLockActive && clock.visible",
+        1,
+    )
+    t = t.replace(
+        "        visible: !Private.KeyNavigationConfig.softKeys",
+        "        visible: !lockItem.mefishLockActive && !Private.KeyNavigationConfig.softKeys",
+    )
+    (OVERLAY_DIR / "lockscreen").mkdir(parents=True, exist_ok=True)
+    (OVERLAY_DIR / "lockscreen/LockItem.qml").write_text(t)
+
+    # 10. lockscreen/LockScreen.qml (hide stock lockscreen StatusBar & NotificationOverviewLayer and disable stock Pannable drag fighting HarmattanLockScreen)
+    t = (LIPSTICK_DIR / "lockscreen/LockScreen.qml").read_text()
+    sb_a = "                visible: !lockScreenBlank.value || !lockContainer.isCurrentItem"
+    if sb_a in t:
+        t = f"// {MARKER}\n" + t.replace(
+            sb_a,
+            "                visible: !(lockContainer.isCurrentItem && lockItem.mefishLockActive) && (!lockScreenBlank.value || !lockContainer.isCurrentItem)",
+            1,
+        )
+    sn_a = "                        showNotifications: ("
+    if sn_a in t:
+        t = t.replace(
+            sn_a,
+            "                        showNotifications: !(lockContainer.isCurrentItem && lockItem.mefishLockActive) && (",
+            1,
+        )
+    pf_a = "                peekFilter {\n                    enabled: !lockScreen.lowPowerMode"
+    if pf_a in t:
+        t = t.replace(
+            pf_a,
+            "                peekFilter {\n                    enabled: !(lockContainer.isCurrentItem && lockItem.mefishLockActive && !deviceLockItem.locked && !lockScreen.needPinQuery) && !lockScreen.lowPowerMode",
+            1,
+        )
+    (OVERLAY_DIR / "lockscreen/LockScreen.qml").write_text(t)
+
+    # 11. layers/LockScreenLayer.qml (hide stock ocean-spiral LockscreenBackground & close cleanly in 0ms once HarmattanLockScreen finishes sliding off-screen — zero 600ms fade / wallpaper jump!)
+    t = ensure_import((LIPSTICK_DIR / "layers/LockScreenLayer.qml").read_text())
+    t = must_replace(
+        t,
+        """    onLockedChanged: {
+        if (!locked && !peekingAtHome) {
+            close()
+        }
+    }""",
+        """    onLockedChanged: {
+        if (!locked && !peekingAtHome) {
+            if (mefishLockOverlayActive) {
+                aboutToClose()
+                closed()
+            } else {
+                close()
+            }
+        }
+    }""",
+        "LockScreenLayer.qml onLockedChanged",
+    )
+    t = must_replace(
+        t,
+        "    underlayItem.children: LockscreenBackground {\n        id: background",
+        f"""    // {MARKER}
+    ConfigurationValue {{ id: mefishLslHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+    ConfigurationValue {{ id: mefishLslLockCfg; key: "{DCONF_LOCKSCREEN}"; defaultValue: true }}
+    readonly property bool mefishLockOverlayActive: !!mefishLslHomeCfg.value && !!mefishLslLockCfg.value
+        && !showingLockCodeEntry && !pendingPinQuery
+    childrenOpaque: !mefishLockOverlayActive
+    peekFilter.leftEnabled: !mefishLockOverlayActive
+    peekFilter.rightEnabled: !mefishLockOverlayActive
+    peekFilter.topEnabled: !mefishLockOverlayActive
+    peekFilter.bottomEnabled: !mefishLockOverlayActive
+
+    underlayItem.children: LockscreenBackground {{
+        id: background
+        opacity: lockScreenLayer.mefishLockOverlayActive ? 0.0 : 1.0""",
+        "LockScreenLayer.qml",
+    )
+    (OVERLAY_DIR / "layers/LockScreenLayer.qml").write_text(t)
+
+    # 12. compositor/BlurSource.qml (suppress Sailfish Gaussian blur behind HarmattanTopMenu & QuickLaunchBar so lower half / background stays crisp like real N9!)
+    t = ensure_import((LIPSTICK_DIR / "compositor/BlurSource.qml").read_text())
+    t = must_replace(
+        t,
+        "    property alias blur: blurEffect.filtering",
+        f"""    // {MARKER}
+    ConfigurationValue {{ id: mefishBsHomeCfg; key: "{DCONF_HOME}"; defaultValue: false }}
+    property bool blur
+    readonly property bool mefishSuppressBlur: !!mefishBsHomeCfg.value
+        && Lipstick.compositor
+        && (Lipstick.compositor.topMenuLayer.exposed || Lipstick.compositor.launcherLayer.exposed)
+        && !Lipstick.compositor.dialogLayer.exposed
+        && !Lipstick.compositor.alarmLayer.exposed""",
+        "BlurSource.qml blur prop",
+    )
+    t = must_replace(
+        t,
+        "        filters: F.BlurFilter\n        sourceItem: compositedItem",
+        "        filters: F.BlurFilter\n        sourceItem: compositedItem\n        filtering: blurSource.blur && !blurSource.mefishSuppressBlur",
+        "BlurSource.qml filtering",
+    )
+    (OVERLAY_DIR / "compositor").mkdir(parents=True, exist_ok=True)
+    (OVERLAY_DIR / "compositor/BlurSource.qml").write_text(t)
+
+
+def mount_overlays():
+    if os.geteuid() != 0:
+        print("ERROR: mount-overlay requires root", file=sys.stderr)
+        return 1
+    mounted = active_mounts()
+    for rel in TARGET_RELPATHS:
+        src = OVERLAY_DIR / rel
+        dst = LIPSTICK_DIR / rel
+        if not src.exists():
+            print(f"ERROR: Missing generated overlay {src}", file=sys.stderr)
+            return 2
+        if str(dst) not in mounted:
+            subprocess.run(["mount", "--bind", str(src), str(dst)], check=True)
+            subprocess.run(["mount", "-o", "remount,ro,bind", str(dst)], check=False)
+    return 0
+
+
+def write_systemd_unit():
+    SYSTEMD_UNIT.write_text(
+        """[Unit]
+Description=MeFish Harmattan Shell non-destructive Lipstick QML bind-mounts
+DefaultDependencies=no
+After=local-fs.target
+Before=user@100000.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mefish-ctl mount-overlay
+ExecStop=/usr/bin/mefish-ctl umount-overlay
+
+[Install]
+WantedBy=multi-user.target
+"""
+    )
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "enable", SYSTEMD_UNIT.name], check=False)
+
+
+def overlay_tree_digest(base_dir=OVERLAY_DIR):
+    h = hashlib.sha256()
+    for rel in TARGET_RELPATHS:
+        p = base_dir / rel
+        if not p.exists():
+            return ""
+        h.update(rel.encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def all_overlays_mounted():
+    mounted = active_mounts()
+    return all(str(LIPSTICK_DIR / rel) in mounted for rel in TARGET_RELPATHS)
+
+
+def has_no_close_hwc():
+    for d in (Path("/etc/systemd/user/lipstick.service.d"), Path("/usr/lib/systemd/user/lipstick.service.d")):
+        if d.is_dir():
+            for cf in sorted(d.glob("*.conf")):
+                try:
+                    if "no-close-hwc" in cf.read_text(errors="replace"):
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
+def install_hook():
+    if os.geteuid() != 0:
+        print("ERROR: install-hook must be run as root (devel-su mefish-ctl install-hook)", file=sys.stderr)
+        return 1
+    was_all_mounted = all_overlays_mounted()
+    old_digest = overlay_tree_digest() if was_all_mounted else ""
+    umount_all()
+    cleanup_legacy_inplace_backups()
+    build_overlays()
+    new_digest = overlay_tree_digest()
+    rc = mount_overlays()
+    if rc != 0:
+        return rc
+    write_systemd_unit()
+    ensure_default_dconf()
+    install_hook.changed = (not was_all_mounted) or (old_digest == "") or (old_digest != new_digest)
+    print("MeFish 2.0 non-destructive bind-mount Lipstick overlays active (rootfs untouched!).")
+    return 0
+install_hook.changed = True
+
+
+def uninstall_hook():
+    if os.geteuid() != 0:
+        print("ERROR: uninstall-hook must be run as root", file=sys.stderr)
+        return 1
+    set_dconf_bool(DCONF_HOME, False)
+    umount_all()
+    cleanup_legacy_inplace_backups()
+    if SYSTEMD_UNIT.exists():
+        subprocess.run(["systemctl", "disable", SYSTEMD_UNIT.name], check=False)
+        SYSTEMD_UNIT.unlink()
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+    if OVERLAY_DIR.exists():
+        shutil.rmtree(OVERLAY_DIR.parent, ignore_errors=True)
+    print("All MeFish Lipstick bind-mounts removed; stock Sailfish QML active.")
+    return 0
+
+
+def restart_lipstick_safe():
+    if has_no_close_hwc():
+        # Devices with QPA_HWC_WORKAROUNDS=no-close-hwc (e.g. Pixel 3a XL bonito HWC2) cannot re-open
+        # a second HWC2 composer client within the same boot without freezing physical panel scanout;
+        # a clean systemd reboot (~20s) boots straight into mefish-lipstick-overlay.service with healthy HWC2.
+        if os.geteuid() == 0:
+            print("Detected HWC2 no-close-hwc platform: rebooting cleanly to reinitialize HWC2 + Lipstick...")
+            subprocess.Popen(["systemctl", "reboot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return 0
+        print("NOTE: Platform uses HWC2 no-close-hwc; reboot once if overlay QML changed (dconf switch is already live).")
+        return 0
+
+    print("Restarting user lipstick.service...")
+    run_as_user(["systemctl", "--user", "reset-failed", "lipstick.service"], timeout=10)
+    r = run_as_user(["systemctl", "--user", "restart", "lipstick.service"], timeout=55)
+    if r.returncode != 0:
+        print(f"WARN: systemctl restart returned {r.returncode}: {r.stderr.strip()}", file=sys.stderr)
+    deadline = time.time() + 14.0
+    healthy = False
+    while time.time() < deadline:
+        st = run_as_user(["systemctl", "--user", "is-active", "lipstick.service"], timeout=5)
+        if st.returncode == 0 and st.stdout.strip() == "active":
+            probe = run_as_user([
+                "gdbus", "call", "--session",
+                "--dest", "org.nemomobile.lipstick",
+                "--object-path", "/WindowModel",
+                "--method", "org.freedesktop.DBus.Peer.Ping",
+            ], timeout=4)
+            if probe.returncode == 0:
+                healthy = True
+                break
+        time.sleep(0.6)
+
+    if healthy:
+        # CRITICAL: restarting lipstick.service stops Requires=lipstick.service boosters (booster-silica-qt5,
+        # booster-browser@sailfish-browser, booster-browser@jolla-email, booster-silica-media@*, maliit-server, etc.).
+        # Re-activate user-session.target so every Sailfish booster & keyboard service comes right back online!
+        run_as_user(["systemctl", "--user", "start", "user-session.target"], timeout=45)
+        print("Lipstick and user-session boosters are active and healthy on session D-Bus.")
+        return 0
+
+    print("ERROR: Lipstick failed health check! Rolling back /desktop/mefish/lipstick_enabled -> false!", file=sys.stderr)
+    set_dconf_bool(DCONF_HOME, False)
+    run_as_user(["systemctl", "--user", "restart", "lipstick.service"], timeout=25)
+    run_as_user(["systemctl", "--user", "start", "user-session.target"], timeout=25)
+    return 3
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        print(f"hook_installed={is_hook_installed()}")
+        print(f"active_bind_mounts={len(active_mounts())}")
+        print(f"lipstick_enabled={get_dconf_bool(DCONF_HOME, False)}")
+        print(f"shell_swipe={get_dconf_bool(DCONF_SWIPE, True)}")
+        print(f"shell_topmenu={get_dconf_bool(DCONF_TOPMENU, True)}")
+        print(f"shell_banners={get_dconf_bool(DCONF_BANNERS, True)}")
+        print(f"shell_volume={get_dconf_bool(DCONF_VOLUME, True)}")
+        print(f"shell_lockscreen={get_dconf_bool(DCONF_LOCKSCREEN, True)}")
+        print(f"shell_dock={get_dconf_bool(DCONF_DOCK, True)}")
+        return 0
+    if cmd == "set" and len(sys.argv) >= 4:
+        mod_map = {
+            "home": DCONF_HOME,
+            "swipe": DCONF_SWIPE,
+            "topmenu": DCONF_TOPMENU,
+            "banners": DCONF_BANNERS,
+            "volume": DCONF_VOLUME,
+            "lockscreen": DCONF_LOCKSCREEN,
+            "dock": DCONF_DOCK,
+        }
+        k = mod_map.get(sys.argv[2].lower())
+        v = sys.argv[3].lower() in ("1", "true", "on", "yes")
+        if not k:
+            print(f"Unknown module {sys.argv[2]!r}; choose from {list(mod_map)}", file=sys.stderr)
+            return 2
+        return 0 if set_dconf_bool(k, v) else 1
+    if cmd == "mount-overlay":
+        return mount_overlays()
+    if cmd == "umount-overlay":
+        if os.geteuid() != 0:
+            return 1
+        umount_all()
+        return 0
+    if cmd == "install-hook":
+        return install_hook()
+    if cmd == "uninstall-hook":
+        rc = uninstall_hook()
+        if rc == 0:
+            return restart_lipstick_safe()
+        return rc
+    if cmd == "enable":
+        need_restart = False
+        if os.geteuid() == 0:
+            rc = install_hook()
+            if rc != 0:
+                return rc
+            need_restart = install_hook.changed
+        elif not is_hook_installed():
+            print("ERROR: Lipstick overlay not mounted yet. Run: devel-su mefish-ctl enable", file=sys.stderr)
+            return 1
+        ensure_default_dconf()
+        if not set_dconf_bool(DCONF_HOME, True):
+            return 1
+        if not need_restart:
+            print("MeFish Harmattan Shell enabled live via dconf (no Lipstick restart needed).")
+            return 0
+        print("MeFish Harmattan Shell enabled via dconf.")
+        return restart_lipstick_safe()
+    if cmd == "disable":
+        set_dconf_bool(DCONF_HOME, False)
+        print("MeFish Harmattan Shell disabled (stock Jolla Home active immediately).")
+        return 0
+    if cmd == "restart":
+        return restart_lipstick_safe()
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="198px" height="126px" viewBox="0 0 66 42">
+  <defs>
+    <linearGradient id="swOn" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0E63B8"/>
+      <stop offset="100%" stop-color="#2E8BFF"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="5" width="62" height="32" rx="16" fill="url(#swOn)" stroke="#55A8FF" stroke-width="1.2"/>
+  <line x1="18" y1="15.5" x2="18" y2="26.5" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
+</svg>

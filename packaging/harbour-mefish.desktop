@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=MeFish
+Name[zh_CN]=MeFish 桌面
+Comment=Nokia N9 MeeGo 1.2 Harmattan Home for Sailfish OS
+Icon=harbour-mefish
+Exec=/usr/bin/harbour-mefish
+X-Nemo-Application-Type=generic
+X-Nemo-Single-Instance=yes
+
+[X-Sailjail]
+Sandboxing=Disabled
+OrganizationName=harbour-mefish
+ApplicationName=harbour-mefish
